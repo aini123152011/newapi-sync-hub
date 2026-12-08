@@ -592,12 +592,37 @@ func (r *Reconciler) RunSync(ctx context.Context, opts SyncOptions) (*model.Sync
 	}
 	r.broker.Publish("INFO", "INIT", "开始执行 [%s]，触发源: %s", modeLabel, trigger)
 
+	var webhookURLCached string
+	triggerLabel := "手动触发"
+	if trigger == "cron" {
+		triggerLabel = "定时自动同步"
+	} else if trigger == "dry_run" {
+		triggerLabel = "预演模式 (Dry-Run)"
+	}
+
 	failRun := func(status string, err error) (*model.SyncRun, *DiffReport, error) {
 		runRec.Status = status
 		runRec.ErrorMessage = err.Error()
 		runRec.DurationMs = time.Since(start).Milliseconds()
 		r.db.Save(runRec)
 		r.broker.Publish("ERROR", "ABORT", "任务中止 (%s): %v", status, err)
+
+		// 正式同步发生非熔断异常失败时，自动推送红色失败告警卡片（熔断场景已有专属卡片，不重复发送）
+		if !opts.DryRun && status == "failed" && webhookURLCached != "" {
+			_ = notify.SendMessage(ctx, webhookURLCached, notify.Message{
+				Level:    notify.LevelError,
+				Title:    "NewAPI-Sync-Hub 同步执行失败",
+				Subtitle: fmt.Sprintf("触发源：%s · 耗时 %.2f 秒", triggerLabel, float64(runRec.DurationMs)/1000.0),
+				Fields: []notify.Field{
+					{Label: "🛑 运行状态", Value: "执行失败 (failed)"},
+					{Label: "💰 上游余额", Value: fmt.Sprintf("$%.2f", runRec.UpstreamBalanceUSD)},
+				},
+				Details: []string{
+					fmt.Sprintf("失败原因：%s", err.Error()),
+					"本次同步已中止，请登录 NewAPI-Sync-Hub 控制台查看实时日志或回滚快照。",
+				},
+			})
+		}
 		return runRec, nil, err
 	}
 
@@ -605,6 +630,7 @@ func (r *Reconciler) RunSync(ctx context.Context, opts SyncOptions) (*model.Sync
 	if err != nil {
 		return failRun("failed", err)
 	}
+	webhookURLCached = settings.WebhookURL
 
 	// ==================== 阶段 1：上下游鉴权、数据采集与熔断校验 ====================
 	r.broker.Publish("INFO", "PHASE-1", "正在连接上游进行鉴权并拉取定价、令牌与健康摘要...")
@@ -624,7 +650,23 @@ func (r *Reconciler) RunSync(ctx context.Context, opts SyncOptions) (*model.Sync
 	}
 	if len(pricing.Data) < settings.MinModelsCircuitBreaker {
 		guardErr := fmt.Errorf("触发防误删熔断护栏：上游返回模型数 (%d) 低于最小安全阈值 (%d)", len(pricing.Data), settings.MinModelsCircuitBreaker)
-		_ = notify.SendWebhook(ctx, settings.WebhookURL, "NewAPI-Sync-Hub 熔断告警", guardErr.Error())
+		if !opts.DryRun && settings.WebhookURL != "" {
+			_ = notify.SendMessage(ctx, settings.WebhookURL, notify.Message{
+				Level:    notify.LevelError,
+				Title:    "NewAPI-Sync-Hub 防误删熔断告警",
+				Subtitle: fmt.Sprintf("触发源：%s · 已自动中止本次同步，未执行任何写入或删除", triggerLabel),
+				Fields: []notify.Field{
+					{Label: "📉 上游返回模型数", Value: fmt.Sprintf("%d 个", len(pricing.Data))},
+					{Label: "🛡️ 最小熔断阈值", Value: fmt.Sprintf("%d 个", settings.MinModelsCircuitBreaker)},
+					{Label: "💰 上游剩余余额", Value: fmt.Sprintf("$%.2f", runRec.UpstreamBalanceUSD)},
+					{Label: "🔒 目标站状态", Value: "已保护（零变更）"},
+				},
+				Details: []string{
+					guardErr.Error(),
+					"请检查上游站点是否出现故障或模型清单异常清空。",
+				},
+			})
+		}
 		return failRun("aborted_by_guard", guardErr)
 	}
 
@@ -668,7 +710,22 @@ func (r *Reconciler) RunSync(ctx context.Context, opts SyncOptions) (*model.Sync
 	}
 	if len(activeItems) == 0 {
 		guardErr := errors.New("触发防误删熔断护栏：筛选后有效分组数为 0，拒绝清空目标站分组与渠道")
-		_ = notify.SendWebhook(ctx, settings.WebhookURL, "NewAPI-Sync-Hub 熔断告警", guardErr.Error())
+		if !opts.DryRun && settings.WebhookURL != "" {
+			_ = notify.SendMessage(ctx, settings.WebhookURL, notify.Message{
+				Level:    notify.LevelError,
+				Title:    "NewAPI-Sync-Hub 防误删熔断告警",
+				Subtitle: fmt.Sprintf("触发源：%s · 已自动中止本次同步，未执行任何写入或删除", triggerLabel),
+				Fields: []notify.Field{
+					{Label: "📦 有效分组数", Value: "0 组"},
+					{Label: "💰 上游剩余余额", Value: fmt.Sprintf("$%.2f", runRec.UpstreamBalanceUSD)},
+					{Label: "🔒 目标站状态", Value: "已保护（零变更）"},
+				},
+				Details: []string{
+					guardErr.Error(),
+					"请检查上游分组列表或本地分组启用策略是否被全部关闭。",
+				},
+			})
+		}
 		return failRun("aborted_by_guard", guardErr)
 	}
 
@@ -1160,8 +1217,63 @@ func (r *Reconciler) RunSync(ctx context.Context, opts SyncOptions) (*model.Sync
 		runRec.DeletedLocalTokens, runRec.SyncedPerfBuckets, runRec.UpstreamBalanceUSD)
 	r.broker.Publish("SUCCESS", "DONE", "%s", summaryMsg)
 
-	if settings.WebhookURL != "" && (runRec.AddedUpTokens > 0 || runRec.DeletedUpTokens > 0 || runRec.CreatedChannels > 0 || runRec.DeletedLocalChannels > 0 || (settings.UpstreamBalanceWarnUSD > 0 && runRec.UpstreamBalanceUSD < settings.UpstreamBalanceWarnUSD)) {
-		_ = notify.SendWebhook(ctx, settings.WebhookURL, "NewAPI-Sync-Hub 同步通知", summaryMsg)
+	hasBalanceWarn := settings.UpstreamBalanceWarnUSD > 0 && runRec.UpstreamBalanceUSD < settings.UpstreamBalanceWarnUSD
+	hasPriceWarn := len(report.PriceWarnings) > 0
+	hasResourceChange := runRec.AddedUpTokens > 0 || runRec.DeletedUpTokens > 0 || runRec.CreatedChannels > 0 || runRec.DeletedLocalChannels > 0 || runRec.DeletedLocalTokens > 0
+
+	if settings.WebhookURL != "" && (hasResourceChange || hasBalanceWarn || hasPriceWarn) {
+		level := notify.LevelSuccess
+		title := "NewAPI-Sync-Hub 同步完成"
+		if hasBalanceWarn || hasPriceWarn {
+			level = notify.LevelWarning
+			title = "NewAPI-Sync-Hub 同步完成（存在预警）"
+		}
+
+		balanceText := fmt.Sprintf("$%.2f", runRec.UpstreamBalanceUSD)
+		if hasBalanceWarn {
+			balanceText = fmt.Sprintf("**$%.2f** ⚠️（低于预警线 $%.2f）", runRec.UpstreamBalanceUSD, settings.UpstreamBalanceWarnUSD)
+		}
+
+		details := make([]string, 0, 8)
+		if hasBalanceWarn {
+			details = append(details, fmt.Sprintf("⚠️ 上游账户余额（$%.2f）已低于预警阈值（$%.2f），请及时充值以免影响下游调用。", runRec.UpstreamBalanceUSD, settings.UpstreamBalanceWarnUSD))
+		}
+		if len(report.ChannelsToCreate) > 0 {
+			names := make([]string, 0, len(report.ChannelsToCreate))
+			for _, item := range report.ChannelsToCreate {
+				names = append(names, item.Name)
+			}
+			details = append(details, fmt.Sprintf("新增目标渠道 (%d)：%s", len(names), strings.Join(names, "、")))
+		}
+		if len(report.ChannelsToDelete) > 0 {
+			names := make([]string, 0, len(report.ChannelsToDelete))
+			for _, item := range report.ChannelsToDelete {
+				names = append(names, item.Name)
+			}
+			details = append(details, fmt.Sprintf("清理失效渠道 (%d)：%s", len(names), strings.Join(names, "、")))
+		}
+		for i, pw := range report.PriceWarnings {
+			if i >= 5 {
+				details = append(details, fmt.Sprintf("其余 %d 条价格波动告警请登录控制台「审计与快照」查看", len(report.PriceWarnings)-5))
+				break
+			}
+			details = append(details, "价格提醒："+pw)
+		}
+
+		_ = notify.SendMessage(ctx, settings.WebhookURL, notify.Message{
+			Level:    level,
+			Title:    title,
+			Subtitle: fmt.Sprintf("触发源：%s · 本次同步总耗时 **%.2f 秒**", triggerLabel, float64(runRec.DurationMs)/1000.0),
+			Fields: []notify.Field{
+				{Label: "📦 活跃分组 / 模型", Value: fmt.Sprintf("%d 组 · %d 模型", runRec.SyncedGroups, runRec.SyncedModels)},
+				{Label: "💰 上游剩余余额", Value: balanceText},
+				{Label: "🔑 上游令牌变更", Value: fmt.Sprintf("新增 +%d · 复用 %d · 清理 -%d", runRec.AddedUpTokens, runRec.ReusedUpTokens, runRec.DeletedUpTokens)},
+				{Label: "🔌 目标渠道变更", Value: fmt.Sprintf("新增 +%d · 更新 %d · 清理 -%d", runRec.CreatedChannels, runRec.UpdatedChannels, runRec.DeletedLocalChannels)},
+				{Label: "🧹 失效用户令牌", Value: fmt.Sprintf("清理 %d 个", runRec.DeletedLocalTokens)},
+				{Label: "📈 24h 性能指标", Value: fmt.Sprintf("回写 %d 桶", runRec.SyncedPerfBuckets)},
+			},
+			Details: details,
+		})
 	}
 	return runRec, report, nil
 }

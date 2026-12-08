@@ -1,4 +1,4 @@
-// Package notify 单元测试：验证 Server酱（Turbo/Server酱³）URL 规范化、报文格式与错误码处理。
+// Package notify 单元测试：验证飞书富媒体卡片、Server酱 Markdown 表格、钉钉/企微 Markdown 及业务错误码处理。
 package notify
 
 import (
@@ -49,8 +49,55 @@ func TestNormalizeWebhookURL(t *testing.T) {
 	}
 }
 
-// TestSendWebhookServerChanPayload 验证 Server酱路径下发送 title+desp 字段及业务错误码校验。
-func TestSendWebhookServerChanPayload(t *testing.T) {
+// TestSendMessageFeishuInteractiveCard 验证飞书端点生成 interactive 富媒体彩色卡片并校验业务错误码。
+func TestSendMessageFeishuInteractiveCard(t *testing.T) {
+	var received map[string]any
+	respCode := 0
+
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		defer r.Body.Close()
+		_ = json.NewDecoder(r.Body).Decode(&received)
+		w.Header().Set("Content-Type", "application/json")
+		_ = json.NewEncoder(w).Encode(map[string]any{
+			"code": respCode,
+			"msg":  "invalid hook",
+		})
+	}))
+	defer srv.Close()
+
+	feishuURL := srv.URL + "/open.feishu.cn/open-apis/bot/v2/hook/test"
+	msg := Message{
+		Level:    LevelSuccess,
+		Title:    "NewAPI-Sync-Hub 同步完成",
+		Subtitle: "定时同步已完成全部 7 阶段对齐",
+		Fields: []Field{
+			{Label: "📦 分组 / 模型", Value: "16 组 · 380 模型"},
+			{Label: "💰 上游余额", Value: "$12.50"},
+		},
+		Details: []string{"新增渠道：生图"},
+	}
+
+	if err := SendMessage(context.Background(), feishuURL, msg); err != nil {
+		t.Fatalf("飞书卡片推送失败: %v", err)
+	}
+	if received["msg_type"] != "interactive" {
+		t.Fatalf("期望 msg_type=interactive，实际: %#v", received["msg_type"])
+	}
+	card, _ := received["card"].(map[string]any)
+	header, _ := card["header"].(map[string]any)
+	if header["template"] != "green" {
+		t.Fatalf("期望绿色卡片头 template=green，实际: %#v", header["template"])
+	}
+
+	// 验证飞书业务非零错误码会返回 error
+	respCode = 19024
+	if err := SendMessage(context.Background(), feishuURL, msg); err == nil {
+		t.Fatalf("预期飞书返回 code=19024 时报错，实际返回 nil")
+	}
+}
+
+// TestSendMessageServerChanMarkdownTable 验证 Server酱发送结构化 Markdown 表格与业务错误码校验。
+func TestSendMessageServerChanMarkdownTable(t *testing.T) {
 	var received map[string]any
 	returnCode := 0
 
@@ -65,20 +112,25 @@ func TestSendWebhookServerChanPayload(t *testing.T) {
 	}))
 	defer srv.Close()
 
-	// 在路径中携带特征字符串以触发 Server酱分支（不访问公网）
 	scURL := srv.URL + "/sctapi.ftqq.com/SCTtest.send"
-	if err := SendWebhook(context.Background(), scURL, "同步完成", "第一行\n第二行"); err != nil {
-		t.Fatalf("预期推送成功，实际报错: %v", err)
-	}
-	if received["title"] != "同步完成" {
-		t.Fatalf("title 不匹配: %#v", received["title"])
+	err := SendMessage(context.Background(), scURL, Message{
+		Level:    LevelWarning,
+		Title:    "NewAPI-Sync-Hub 余额预警",
+		Subtitle: "上游余额低于设定阈值",
+		Fields: []Field{
+			{Label: "当前余额", Value: "$3.20"},
+			{Label: "预警线", Value: "$5.00"},
+		},
+		Details: []string{"请尽快为上游账号充值"},
+	})
+	if err != nil {
+		t.Fatalf("预期 Server酱推送成功，实际报错: %v", err)
 	}
 	desp, _ := received["desp"].(string)
-	if !strings.Contains(desp, "第一行\n\n第二行") {
-		t.Fatalf("desp Markdown 分段不匹配: %q", desp)
+	if !strings.Contains(desp, "| **当前余额** | $3.20 |") {
+		t.Fatalf("Server酱 desp 缺少 Markdown 表格: %q", desp)
 	}
 
-	// 验证 Server酱返回非零业务码时正确返回错误
 	returnCode = 40001
 	if err := SendWebhook(context.Background(), scURL, "测试失败", "内容"); err == nil {
 		t.Fatalf("预期业务错误码触发报错，但返回 nil")

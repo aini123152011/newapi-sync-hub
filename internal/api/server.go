@@ -512,23 +512,50 @@ func (s *Server) handleTestConnections(c *gin.Context) {
 	})
 }
 
-// handleTestWebhook 发送一条测试消息到已保存或传入的 Webhook 地址。
+// handleTestWebhook 发送一条结构化富媒体测试卡片到已保存或传入的 Webhook 地址。
 func (s *Server) handleTestWebhook(c *gin.Context) {
 	var req struct {
 		WebhookURL string `json:"webhook_url"`
 	}
 	_ = c.ShouldBindJSON(&req)
+	var settings model.SystemSettings
+	s.cfg.DB.First(&settings, 1)
+
 	urlStr := strings.TrimSpace(req.WebhookURL)
 	if urlStr == "" {
-		var settings model.SystemSettings
-		s.cfg.DB.First(&settings, 1)
 		urlStr = settings.WebhookURL
 	}
 	if urlStr == "" {
 		c.JSON(http.StatusBadRequest, gin.H{"success": false, "message": "请先填写 Webhook 地址"})
 		return
 	}
-	if err := notify.SendWebhook(c.Request.Context(), urlStr, "NewAPI-Sync-Hub 连通性测试", "这是一条来自 NewAPI-Sync-Hub 控制台的测试通知消息。"); err != nil {
+
+	schedStatus := s.cfg.Scheduler.GetStatus()
+	schedText := "已暂停"
+	if schedStatus.Enabled {
+		schedText = "运行中 (`" + schedStatus.CronExpr + "`)"
+	}
+	warnText := "未启用"
+	if settings.UpstreamBalanceWarnUSD > 0 {
+		warnText = "$" + strconv.FormatFloat(settings.UpstreamBalanceWarnUSD, 'f', 2, 64) + " USD"
+	}
+
+	testMsg := notify.Message{
+		Level:    notify.LevelInfo,
+		Title:    "NewAPI-Sync-Hub 推送连通性测试",
+		Subtitle: "这是一条来自控制台的测试通知，说明当前推送通道已配置成功。",
+		Fields: []notify.Field{
+			{Label: "📡 识别渠道", Value: notify.DetectChannelName(urlStr)},
+			{Label: "✅ 连通状态", Value: "校验通过"},
+			{Label: "⏱️ 定时调度", Value: schedText},
+			{Label: "💰 余额预警线", Value: warnText},
+		},
+		Details: []string{
+			"后续当发生渠道/令牌增删、上游余额不足、价格异常波动、防误删熔断或同步失败时，将自动推送富媒体卡片通知。",
+		},
+	}
+
+	if err := notify.SendMessage(c.Request.Context(), urlStr, testMsg); err != nil {
 		c.JSON(http.StatusBadRequest, gin.H{"success": false, "message": "推送失败: " + err.Error()})
 		return
 	}
