@@ -1,0 +1,43 @@
+# ==============================================================================
+# NewAPI-Sync-Hub 异地独立服务器部署专用编排文件 (Standalone Mode)
+# 适用场景：将 Sync-Hub 部署在另一台独立服务器上，跨机管理远端 New API 实例。
+# 使用方式：docker compose -f docker-compose.standalone.yml up -d --build
+# 数据库安全：在 Web 控制台开启「内置 SSH 加密隧道」，目标服务器无需对公网开放 5432 端口。
+# ==============================================================================
+
+services:
+  newapi-sync-hub:
+    build: .
+    image: newapi-sync-hub:latest
+    container_name: newapi-sync-hub
+    restart: always
+    ports:
+      - "${SYNC_HUB_PORT:-3010}:3010"
+    volumes:
+      - ./data:/app/data
+    environment:
+      - TZ=${TZ:-Asia/Shanghai}
+      - PORT=3010
+      - DATA_DIR=/app/data
+      - ADMIN_USERNAME=${ADMIN_USERNAME:-admin}
+      - ADMIN_PASSWORD=${ADMIN_PASSWORD}
+      - MASTER_KEY=${MASTER_KEY}
+      - DEFAULT_UPSTREAM_URL=${DEFAULT_UPSTREAM_URL:-https://upstream.example.com}
+      - DEFAULT_UPSTREAM_USER=${DEFAULT_UPSTREAM_USER:-}
+      - DEFAULT_UPSTREAM_PASS=${DEFAULT_UPSTREAM_PASS:-}
+      - DEFAULT_LOCAL_API_URL=${DEFAULT_LOCAL_API_URL:-https://your-target-newapi.example.com}
+      - DEFAULT_LOCAL_ADMIN_USER=${DEFAULT_LOCAL_ADMIN_USER:-admin}
+      - DEFAULT_LOCAL_ADMIN_PASS=${DEFAULT_LOCAL_ADMIN_PASS:-}
+      - DEFAULT_LOCAL_PG_DSN=${DEFAULT_LOCAL_PG_DSN:-}
+    networks:
+      - sync-hub-net
+    healthcheck:
+      test: ["CMD-SHELL", "wget -q -O - http://127.0.0.1:3010/api/v1/health || exit 1"]
+      interval: 30s
+      timeout: 5s
+      retries: 3
+      start_period: 10s
+
+networks:
+  sync-hub-net:
+    driver: bridge

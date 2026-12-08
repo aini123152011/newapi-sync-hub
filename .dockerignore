@@ -1,0 +1,11 @@
+# 排除无需打入 Docker 构建上下文的本地临时目录与缓存文件
+node_modules
+frontend/node_modules
+frontend/dist
+data
+*.exe
+*.db
+*.db-shm
+*.db-wal
+.env
+.git

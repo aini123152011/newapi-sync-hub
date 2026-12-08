@@ -1,0 +1,42 @@
+# ==============================================================================
+# NewAPI-Sync-Hub 1Panel Docker Compose 标准编排文件
+# 直接接入已部署的 new-api_new-api-network 容器内网，实现本地接口与数据库零公网暴露通信
+# ==============================================================================
+
+services:
+  newapi-sync-hub:
+    build: .
+    image: newapi-sync-hub:latest
+    container_name: newapi-sync-hub
+    restart: always
+    ports:
+      - "${SYNC_HUB_PORT:-3010}:3010"
+    volumes:
+      - ./data:/app/data
+    environment:
+      - TZ=${TZ:-Asia/Shanghai}
+      - PORT=3010
+      - DATA_DIR=/app/data
+      - ADMIN_USERNAME=${ADMIN_USERNAME:-admin}
+      - ADMIN_PASSWORD=${ADMIN_PASSWORD}
+      - MASTER_KEY=${MASTER_KEY}
+      - DEFAULT_UPSTREAM_URL=${DEFAULT_UPSTREAM_URL:-https://upstream.example.com}
+      - DEFAULT_UPSTREAM_USER=${DEFAULT_UPSTREAM_USER:-}
+      - DEFAULT_UPSTREAM_PASS=${DEFAULT_UPSTREAM_PASS:-}
+      - DEFAULT_LOCAL_API_URL=${DEFAULT_LOCAL_API_URL:-http://new-api:3000}
+      - DEFAULT_LOCAL_ADMIN_USER=${DEFAULT_LOCAL_ADMIN_USER:-admin}
+      - DEFAULT_LOCAL_ADMIN_PASS=${DEFAULT_LOCAL_ADMIN_PASS:-}
+      - DEFAULT_LOCAL_PG_DSN=${DEFAULT_LOCAL_PG_DSN:-}
+    networks:
+      - new-api-network
+    healthcheck:
+      test: ["CMD-SHELL", "wget -q -O - http://127.0.0.1:3010/api/v1/health || exit 1"]
+      interval: 30s
+      timeout: 5s
+      retries: 3
+      start_period: 10s
+
+networks:
+  new-api-network:
+    external: true
+    name: new-api_new-api-network
