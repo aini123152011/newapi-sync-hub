@@ -6,6 +6,8 @@ package newapi
 import (
 	"bytes"
 	"context"
+	"crypto/sha256"
+	"encoding/hex"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -15,11 +17,81 @@ import (
 	"net/url"
 	"strconv"
 	"strings"
+	"sync"
 	"time"
 )
 
 // QuotaPerUnit New API 默认 1 美元对应的内部额度单位（500000 = $1.00）。
 const QuotaPerUnit = 500000.0
+
+// cachedSession 保存进程级复用的登录会话状态（JWT + CookieJar），
+// 避免每小时定时同步或页面刷新重复调用 /api/user/login 导致触发 New API 的
+// 409 AUTH_SESSION_LIMIT（并发会话上限）或 429 AUTH_SESSION_ISSUANCE_LIMIT（24h 签发上限）。
+type cachedSession struct {
+	mu          sync.Mutex
+	baseURL     string
+	jar         *cookiejar.Jar
+	accessToken string
+	userID      int
+	updatedAt   time.Time
+}
+
+var (
+	sessionStoreMu sync.Mutex
+	sessionStore   = make(map[string]*cachedSession)
+)
+
+// sessionCacheKey 根据站点地址、用户名与密码摘要生成唯一会话复用键。
+func sessionCacheKey(baseURL, username, password string) string {
+	sum := sha256.Sum256([]byte(password))
+	return baseURL + "|" + username + "|" + hex.EncodeToString(sum[:8])
+}
+
+// getOrCreateSession 获取或创建指定凭据对应的进程级共享会话对象。
+func getOrCreateSession(baseURL, username, password string) *cachedSession {
+	key := sessionCacheKey(baseURL, username, password)
+	sessionStoreMu.Lock()
+	defer sessionStoreMu.Unlock()
+	if s, ok := sessionStore[key]; ok {
+		return s
+	}
+	jar, _ := cookiejar.New(nil)
+	s := &cachedSession{
+		baseURL: baseURL,
+		jar:     jar,
+	}
+	sessionStore[key] = s
+	return s
+}
+
+// LogoutAllCachedSessions 在进程优雅停机时注销全部已缓存的登录会话，避免容器重启后残留僵尸 Session。
+func LogoutAllCachedSessions(ctx context.Context) {
+	sessionStoreMu.Lock()
+	items := make([]*cachedSession, 0, len(sessionStore))
+	for k, s := range sessionStore {
+		items = append(items, s)
+		delete(sessionStore, k)
+	}
+	sessionStoreMu.Unlock()
+
+	for _, s := range items {
+		s.mu.Lock()
+		if s.baseURL != "" && (s.accessToken != "" || s.jar != nil) {
+			cli := &Client{
+				baseURL:     s.baseURL,
+				userID:      s.userID,
+				accessToken: s.accessToken,
+				httpClient: &http.Client{
+					Timeout: 5 * time.Second,
+					Jar:     s.jar,
+				},
+			}
+			_ = cli.Logout(ctx)
+			s.accessToken = ""
+		}
+		s.mu.Unlock()
+	}
+}
 
 // Client New API HTTP 接口客户端实例。
 type Client struct {
@@ -146,7 +218,11 @@ type OptionItem struct {
 	Value string `json:"value"`
 }
 
-// EnsureAuth 确保客户端已完成鉴权：若配置了 PAT 则直接使用，否则调用 /api/user/login 获取短期 JWT。
+// EnsureAuth 确保客户端已完成鉴权：
+// 1. 若配置了静态 PAT 令牌，直接走无状态鉴权（不创建任何登录会话）；
+// 2. 若使用账号密码，则优先复用进程级共享会话（JWT + CookieJar）；
+// 3. 若短期 JWT 过期（401），优先通过 /api/user/auth/refresh 在原会话内无感续期；
+// 4. 仅当无缓存会话或刷新失效时，才执行一次新登录并写入共享缓存，彻底杜绝会话泄露。
 func (c *Client) EnsureAuth(ctx context.Context) (*UserProfile, error) {
 	if c.baseURL == "" {
 		return nil, errors.New("New API 地址未配置")
@@ -162,20 +238,91 @@ func (c *Client) EnsureAuth(ctx context.Context) (*UserProfile, error) {
 		}
 		return prof, nil
 	}
-	return c.Login(ctx)
+	if c.username == "" || c.password == "" {
+		return nil, errors.New("未配置登录用户名或密码（亦未提供 PAT 令牌）")
+	}
+
+	sess := getOrCreateSession(c.baseURL, c.username, c.password)
+	sess.mu.Lock()
+	defer sess.mu.Unlock()
+
+	// 绑定共享 CookieJar 与已缓存的 JWT，确保后续同实例及跨实例请求复用同一条后端 Session
+	c.httpClient.Jar = sess.jar
+	if sess.accessToken != "" {
+		c.accessToken = sess.accessToken
+		if sess.userID > 0 {
+			c.userID = sess.userID
+		}
+		// 1. 尝试直接复用已有会话校验当前用户信息
+		if prof, status, err := c.getSelfOnce(ctx); err == nil {
+			sess.userID = prof.ID
+			sess.updatedAt = time.Now()
+			return prof, nil
+		} else if status == http.StatusUnauthorized {
+			// 2. 短期 JWT 过期时，先尝试用 Refresh Cookie 在原会话内无感刷新（不消耗新 Session 名额）
+			if rerr := c.refreshSessionUnlocked(ctx); rerr == nil {
+				sess.accessToken = c.accessToken
+				if prof2, _, gerr := c.getSelfOnce(ctx); gerr == nil {
+					sess.userID = prof2.ID
+					sess.updatedAt = time.Now()
+					return prof2, nil
+				}
+			}
+			// 3. 刷新失败说明原会话已失效，清理旧缓存并准备重新登录
+			_ = c.Logout(ctx)
+			freshJar, _ := cookiejar.New(nil)
+			sess.jar = freshJar
+			sess.accessToken = ""
+			c.httpClient.Jar = freshJar
+			c.accessToken = ""
+		}
+	}
+
+	// 无可用缓存会话时执行一次登录并写入共享缓存
+	prof, err := c.loginUnlocked(ctx)
+	if err != nil {
+		return nil, err
+	}
+	sess.accessToken = c.accessToken
+	sess.userID = prof.ID
+	sess.updatedAt = time.Now()
+	return prof, nil
 }
 
-// Login 使用用户名与密码调用 POST /api/user/login 登录，自动解析新版 JWT（access_token）与用户资料。
+// Login 使用用户名与密码执行登录并更新共享会话缓存。
 func (c *Client) Login(ctx context.Context) (*UserProfile, error) {
 	if c.username == "" || c.password == "" {
 		return nil, errors.New("未配置登录用户名或密码（亦未提供 PAT 令牌）")
 	}
+	sess := getOrCreateSession(c.baseURL, c.username, c.password)
+	sess.mu.Lock()
+	defer sess.mu.Unlock()
+
+	c.httpClient.Jar = sess.jar
+	prof, err := c.loginUnlocked(ctx)
+	if err != nil {
+		return nil, err
+	}
+	sess.accessToken = c.accessToken
+	sess.userID = prof.ID
+	sess.updatedAt = time.Now()
+	return prof, nil
+}
+
+// loginUnlocked 执行底层 POST /api/user/login 请求，自动解析新版 JWT 与用户资料（调用方需持有会话锁）。
+func (c *Client) loginUnlocked(ctx context.Context) (*UserProfile, error) {
 	payload := map[string]string{
 		"username": c.username,
 		"password": c.password,
 	}
-	raw, err := c.doRaw(ctx, http.MethodPost, "/api/user/login", payload, false)
+	raw, status, err := c.doOnce(ctx, http.MethodPost, "/api/user/login", payload, false)
 	if err != nil {
+		if status == http.StatusConflict && strings.Contains(err.Error(), "AUTH_SESSION_LIMIT") {
+			return nil, fmt.Errorf("触发 New API 并发会话数上限 (409 AUTH_SESSION_LIMIT)，建议在系统设置中改用 PAT 访问令牌或清理旧登录会话；原始错误: %w", err)
+		}
+		if status == http.StatusTooManyRequests && strings.Contains(err.Error(), "AUTH_SESSION_ISSUANCE_LIMIT") {
+			return nil, fmt.Errorf("触发 New API 24h 会话签发频次上限 (429 AUTH_SESSION_ISSUANCE_LIMIT)，建议改用 PAT 访问令牌；原始错误: %w", err)
+		}
 		return nil, err
 	}
 	var env apiEnvelope
@@ -224,6 +371,114 @@ func (c *Client) Login(ctx context.Context) (*UserProfile, error) {
 	}
 	prof.BalanceUSD = float64(prof.Quota) / QuotaPerUnit
 	return &prof, nil
+}
+
+// refreshSessionUnlocked 调用 POST /api/user/auth/refresh 利用现有 Refresh Cookie 换取新 JWT，
+// 在同一条 user_sessions 记录内续期，不新增并发会话数。
+func (c *Client) refreshSessionUnlocked(ctx context.Context) error {
+	raw, _, err := c.doOnce(ctx, http.MethodPost, "/api/user/auth/refresh", map[string]any{}, true)
+	if err != nil {
+		return err
+	}
+	var env apiEnvelope
+	if err := json.Unmarshal(raw, &env); err != nil {
+		return err
+	}
+	if !env.Success {
+		return fmt.Errorf("刷新令牌被拒绝: %s", env.Message)
+	}
+	var res struct {
+		AccessToken string `json:"access_token"`
+		Token       string `json:"token"`
+	}
+	if err := json.Unmarshal(env.Data, &res); err != nil {
+		return err
+	}
+	tok := res.AccessToken
+	if tok == "" {
+		tok = res.Token
+	}
+	if tok == "" {
+		return errors.New("刷新响应未返回有效 access_token")
+	}
+	c.accessToken = tok
+	return nil
+}
+
+// refreshOrRelogin 当业务请求遭遇 401 时，优先在原会话内刷新 JWT，仅在刷新失败后才重登。
+func (c *Client) refreshOrRelogin(ctx context.Context) error {
+	if c.patToken != "" || c.username == "" || c.password == "" {
+		return errors.New("无账号密码凭据可用于续期")
+	}
+	sess := getOrCreateSession(c.baseURL, c.username, c.password)
+	sess.mu.Lock()
+	defer sess.mu.Unlock()
+
+	c.httpClient.Jar = sess.jar
+	// 若并发协程已经刷新了更新的 token，直接采用无需重复刷新
+	if sess.accessToken != "" && sess.accessToken != c.accessToken {
+		c.accessToken = sess.accessToken
+		if sess.userID > 0 {
+			c.userID = sess.userID
+		}
+		return nil
+	}
+	if err := c.refreshSessionUnlocked(ctx); err == nil {
+		sess.accessToken = c.accessToken
+		sess.updatedAt = time.Now()
+		return nil
+	}
+	_ = c.Logout(ctx)
+	freshJar, _ := cookiejar.New(nil)
+	sess.jar = freshJar
+	sess.accessToken = ""
+	c.httpClient.Jar = freshJar
+	c.accessToken = ""
+
+	prof, err := c.loginUnlocked(ctx)
+	if err != nil {
+		return err
+	}
+	sess.accessToken = c.accessToken
+	sess.userID = prof.ID
+	sess.updatedAt = time.Now()
+	return nil
+}
+
+// Logout 注销当前登录会话（优先调用新版 POST /api/user/auth/logout，失败时兼容旧版 GET /api/user/logout）。
+func (c *Client) Logout(ctx context.Context) error {
+	if c.baseURL == "" || c.patToken != "" {
+		return nil
+	}
+	if _, _, err := c.doOnce(ctx, http.MethodPost, "/api/user/auth/logout", map[string]any{}, true); err == nil {
+		return nil
+	}
+	_, _, err := c.doOnce(ctx, http.MethodGet, "/api/user/logout", nil, true)
+	return err
+}
+
+// getSelfOnce 执行单次 GET /api/user/self 校验（不触发自动重登），供 EnsureAuth 判定会话有效性。
+func (c *Client) getSelfOnce(ctx context.Context) (*UserProfile, int, error) {
+	raw, status, err := c.doOnce(ctx, http.MethodGet, "/api/user/self", nil, true)
+	if err != nil {
+		return nil, status, err
+	}
+	var env apiEnvelope
+	if err := json.Unmarshal(raw, &env); err != nil {
+		return nil, status, err
+	}
+	if !env.Success {
+		return nil, status, fmt.Errorf("获取用户信息失败: %s", env.Message)
+	}
+	var prof UserProfile
+	if err := json.Unmarshal(env.Data, &prof); err != nil {
+		return nil, status, err
+	}
+	if prof.ID > 0 {
+		c.userID = prof.ID
+	}
+	prof.BalanceUSD = float64(prof.Quota) / QuotaPerUnit
+	return &prof, status, nil
 }
 
 // GetSelf 调用 GET /api/user/self 查询当前登录账号最新资料与余额。
@@ -589,18 +844,18 @@ func (c *Client) FixChannelsAbilities(ctx context.Context) error {
 	return nil
 }
 
-// doRaw 发送底层 JSON 请求并自动附加鉴权头；若收到 401 且配有账号密码，自动重登续期一次。
+// doRaw 发送底层 JSON 请求并自动附加鉴权头；若收到 401 且配有账号密码，优先刷新令牌续期，失败再重登。
 func (c *Client) doRaw(ctx context.Context, method, path string, body any, withAuth bool) ([]byte, error) {
 	raw, status, err := c.doOnce(ctx, method, path, body, withAuth)
 	if err != nil && status == http.StatusUnauthorized && withAuth && c.patToken == "" && c.username != "" {
-		if _, lerr := c.Login(ctx); lerr == nil {
+		if rerr := c.refreshOrRelogin(ctx); rerr == nil {
 			raw, _, err = c.doOnce(ctx, method, path, body, withAuth)
 		}
 	}
 	return raw, err
 }
 
-// doOnce 执行单次 HTTP 请求并检查状态码。
+// doOnce 执行单次 HTTP 请求并检查状态码（对 auth/refresh 与 auth/logout 自动附加同源 Origin 头以通过安全校验）。
 func (c *Client) doOnce(ctx context.Context, method, path string, body any, withAuth bool) ([]byte, int, error) {
 	var reader io.Reader
 	if body != nil {
@@ -616,6 +871,12 @@ func (c *Client) doOnce(ctx context.Context, method, path string, body any, with
 	}
 	req.Header.Set("User-Agent", "NewAPI-Sync-Hub/1.0")
 	req.Header.Set("Accept", "application/json")
+	if method != http.MethodGet && c.baseURL != "" {
+		// New API 在 SESSION_COOKIE_SECURE=true 模式下对 /api/user/auth/refresh 与 logout 执行严格同源 Origin 校验
+		if u, uerr := url.Parse(c.baseURL); uerr == nil && u.Scheme != "" && u.Host != "" {
+			req.Header.Set("Origin", u.Scheme+"://"+u.Host)
+		}
+	}
 	if body != nil {
 		req.Header.Set("Content-Type", "application/json")
 	}

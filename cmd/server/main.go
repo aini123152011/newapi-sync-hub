@@ -16,6 +16,7 @@ import (
 	"newapi-sync-hub/internal/crypto"
 	"newapi-sync-hub/internal/engine"
 	"newapi-sync-hub/internal/model"
+	"newapi-sync-hub/internal/newapi"
 	"newapi-sync-hub/internal/scheduler"
 	"newapi-sync-hub/internal/sse"
 )
@@ -75,10 +76,11 @@ func main() {
 	signal.Notify(quit, syscall.SIGINT, syscall.SIGTERM)
 	<-quit
 
-	log.Println("[INFO] 正在停止定时调度器与 HTTP 服务...")
+	log.Println("[INFO] 正在停止定时调度器、注销缓存会话并关闭 HTTP 服务...")
 	sched.Stop()
 	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
 	defer cancel()
+	newapi.LogoutAllCachedSessions(ctx)
 	_ = srv.Shutdown(ctx)
 }
 
