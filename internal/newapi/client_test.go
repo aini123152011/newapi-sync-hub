@@ -97,3 +97,22 @@ func TestSessionReuseRefreshAndLogout(t *testing.T) {
 		t.Fatalf("期望停机注销 1 次，实际注销 %d 次", got)
 	}
 }
+
+// TestIsTransientNetErr 验证对容器重启窗口典型网络错误的准确识别。
+func TestIsTransientNetErr(t *testing.T) {
+	if !isTransientNetErr(context.DeadlineExceeded) {
+		// 超时不应误判为短断连
+	} else {
+		t.Fatalf("DeadlineExceeded 不应判定为可立即重试的短断连")
+	}
+	if !isTransientNetErr(errStub("dial tcp 172.18.0.4:3000: connect: connection refused")) {
+		t.Fatalf("connection refused 应判定为可重试短暂异常")
+	}
+	if !isTransientNetErr(errStub("read tcp: connection reset by peer")) {
+		t.Fatalf("connection reset by peer 应判定为可重试短暂异常")
+	}
+}
+
+type errStub string
+
+func (e errStub) Error() string { return string(e) }

@@ -844,9 +844,40 @@ func (c *Client) FixChannelsAbilities(ctx context.Context) error {
 	return nil
 }
 
-// doRaw 发送底层 JSON 请求并自动附加鉴权头；若收到 401 且配有账号密码，优先刷新令牌续期，失败再重登。
+// isTransientNetErr 判断错误是否属于目标站容器重启或短暂网络抖动引起的可重试传输层异常。
+func isTransientNetErr(err error) bool {
+	if err == nil {
+		return false
+	}
+	msg := strings.ToLower(err.Error())
+	return strings.Contains(msg, "connection refused") ||
+		strings.Contains(msg, "connection reset by peer") ||
+		strings.Contains(msg, "broken pipe") ||
+		strings.Contains(msg, "unexpected eof") ||
+		errors.Is(err, io.EOF)
+}
+
+// doRaw 发送底层 JSON 请求并自动附加鉴权头：
+// 1. 若遇到目标站重启/短暂断连（connection refused / EOF 等），自动退避重试最多 3 次；
+// 2. 若收到 401 且配有账号密码，优先刷新令牌续期，失败再重登。
 func (c *Client) doRaw(ctx context.Context, method, path string, body any, withAuth bool) ([]byte, error) {
-	raw, status, err := c.doOnce(ctx, method, path, body, withAuth)
+	backoffs := []time.Duration{2 * time.Second, 3 * time.Second, 4 * time.Second}
+	var (
+		raw    []byte
+		status int
+		err    error
+	)
+	for attempt := 0; attempt <= len(backoffs); attempt++ {
+		raw, status, err = c.doOnce(ctx, method, path, body, withAuth)
+		if err == nil || status != 0 || !isTransientNetErr(err) || attempt == len(backoffs) {
+			break
+		}
+		select {
+		case <-ctx.Done():
+			return nil, ctx.Err()
+		case <-time.After(backoffs[attempt]):
+		}
+	}
 	if err != nil && status == http.StatusUnauthorized && withAuth && c.patToken == "" && c.username != "" {
 		if rerr := c.refreshOrRelogin(ctx); rerr == nil {
 			raw, _, err = c.doOnce(ctx, method, path, body, withAuth)

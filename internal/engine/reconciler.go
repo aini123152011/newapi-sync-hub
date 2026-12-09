@@ -1062,14 +1062,17 @@ func (r *Reconciler) RunSync(ctx context.Context, opts SyncOptions) (*model.Sync
 		}
 	}
 
-	// ==================== 阶段 5：目标站渠道对齐更新与非托管旧渠道硬删除 ====================
-	r.broker.Publish("INFO", "PHASE-5", "正在同步目标站 type=60 多协议渠道并清理旧渠道...")
+	// ==================== 阶段 5：目标站渠道差量对齐更新与非托管旧渠道硬删除 ====================
+	r.broker.Publish("INFO", "PHASE-5", "正在差量比对并同步目标站 type=60 多协议渠道（跳过无变更渠道以减轻目标站缓存重建压力）...")
 	upBaseClean := strings.TrimRight(upClientBaseURL(r, upClient), "/")
+	skippedUnchangedChannels := 0
+	channelMutations := 0
 
 	for _, it := range activeItems {
 		chName := formatChannelName(settings.ChannelNameTemplate, it.GroupName)
 		modelsCSV := strings.Join(it.Models, ",")
 		plainKey := plainKeyByGroup[it.GroupName]
+		tok := chosenUpToken[it.GroupName]
 		// 若该分组配置了独立上游地址（如生图直连域名），则优先使用独立地址覆盖全局上游地址
 		targetBaseURL := upBaseClean
 		if custom := strings.TrimRight(strings.TrimSpace(it.CustomBaseURL), "/"); custom != "" {
@@ -1077,6 +1080,15 @@ func (r *Reconciler) RunSync(ctx context.Context, opts SyncOptions) (*model.Sync
 		}
 
 		if existingCh, ok := matchedChannelByGroup[it.GroupName]; ok {
+			// 比对现有渠道全部关键属性与绑定令牌，若完全一致且处于启用状态则跳过 PUT 写入，避免触发 New API 高频 InitChannelCache 竞态
+			if !channelNeedsUpdate(existingCh, chName, targetBaseURL, modelsCSV, it.GroupName, bindByGroup[it.GroupName], tok.ID, plainKey) {
+				skippedUnchangedChannels++
+				continue
+			}
+			// 连续变更多个渠道时增加 150ms 平缓间隔，错开 New API 异步重建渠道缓存窗口
+			if channelMutations > 0 {
+				time.Sleep(150 * time.Millisecond)
+			}
 			upd := newapi.ChannelItem{
 				ID:      existingCh.ID,
 				Name:    chName,
@@ -1097,7 +1109,11 @@ func (r *Reconciler) RunSync(ctx context.Context, opts SyncOptions) (*model.Sync
 				}
 			}
 			runRec.UpdatedChannels++
+			channelMutations++
 		} else {
+			if channelMutations > 0 {
+				time.Sleep(150 * time.Millisecond)
+			}
 			createItem := newapi.ChannelItem{
 				Name:    chName,
 				Type:    ChannelTypeNewAPI,
@@ -1112,52 +1128,66 @@ func (r *Reconciler) RunSync(ctx context.Context, opts SyncOptions) (*model.Sync
 				return failRun("failed", err)
 			}
 			runRec.CreatedChannels++
+			channelMutations++
 		}
+	}
+	if skippedUnchangedChannels > 0 {
+		r.broker.Publish("INFO", "PHASE-5", "渠道差量比对完成：更新 %d 条，新建 %d 条，跳过 %d 条无变更渠道",
+			runRec.UpdatedChannels, runRec.CreatedChannels, skippedUnchangedChannels)
 	}
 
 	if settings.PurgeLocalOldChannels && len(report.ChannelsToDelete) > 0 {
 		for _, del := range report.ChannelsToDelete {
+			if channelMutations > 0 {
+				time.Sleep(150 * time.Millisecond)
+			}
 			if err := localClient.DeleteChannel(ctx, del.ID); err != nil {
 				r.broker.Publish("WARN", "CHANNEL", "删除旧渠道 #%d [%s] 失败: %v", del.ID, del.Name, err)
 			} else {
 				runRec.DeletedLocalChannels++
+				channelMutations++
 				r.broker.Publish("INFO", "CHANNEL", "已硬删除旧渠道 #%d [%s] (原分组: %s)", del.ID, del.Name, del.Group)
 			}
 		}
 	}
 
-	latestChannels, err := localClient.ListAllChannels(ctx)
-	if err == nil {
-		chIDByGroup := make(map[string]newapi.ChannelItem)
-		for _, ch := range latestChannels {
-			if ch.Tag == ManagedChannelTag {
-				chIDByGroup[ch.Group] = ch
+	// 仅在存在渠道新增/修改/删除时刷新绑定表与目标站路由索引，避免无变更同步反复重建缓存
+	if channelMutations > 0 || len(bindByGroup) != len(activeItems) {
+		latestChannels, err := localClient.ListAllChannels(ctx)
+		if err == nil {
+			chIDByGroup := make(map[string]newapi.ChannelItem)
+			for _, ch := range latestChannels {
+				if ch.Tag == ManagedChannelTag {
+					chIDByGroup[ch.Group] = ch
+				}
+			}
+			r.db.Where("1 = 1").Delete(&model.ResourceBinding{})
+			for _, it := range activeItems {
+				tok := chosenUpToken[it.GroupName]
+				plainKey := plainKeyByGroup[it.GroupName]
+				encKey, _ := r.box.Encrypt(plainKey)
+				ch := chIDByGroup[it.GroupName]
+				r.db.Create(&model.ResourceBinding{
+					GroupName:         it.GroupName,
+					UpstreamTokenID:   tok.ID,
+					UpstreamTokenName: tok.Name,
+					UpstreamKeyEnc:    encKey,
+					UpstreamKeyMasked: crypto.MaskSecret(plainKey),
+					LocalChannelID:    ch.ID,
+					LocalChannelName:  ch.Name,
+					SyncedAt:          time.Now(),
+				})
 			}
 		}
-		r.db.Where("1 = 1").Delete(&model.ResourceBinding{})
-		for _, it := range activeItems {
-			tok := chosenUpToken[it.GroupName]
-			plainKey := plainKeyByGroup[it.GroupName]
-			encKey, _ := r.box.Encrypt(plainKey)
-			ch := chIDByGroup[it.GroupName]
-			r.db.Create(&model.ResourceBinding{
-				GroupName:         it.GroupName,
-				UpstreamTokenID:   tok.ID,
-				UpstreamTokenName: tok.Name,
-				UpstreamKeyEnc:    encKey,
-				UpstreamKeyMasked: crypto.MaskSecret(plainKey),
-				LocalChannelID:    ch.ID,
-				LocalChannelName:  ch.Name,
-				SyncedAt:          time.Now(),
-			})
+		if channelMutations > 0 {
+			if err := localClient.FixChannelsAbilities(ctx); err != nil {
+				r.broker.Publish("WARN", "CHANNEL", "调用 /api/channel/fix 刷新路由索引返回提示: %v", err)
+			}
 		}
 	}
-	if err := localClient.FixChannelsAbilities(ctx); err != nil {
-		r.broker.Publish("WARN", "CHANNEL", "调用 /api/channel/fix 刷新路由索引返回提示: %v", err)
-	}
 
-	// ==================== 阶段 6：全量替换目标站分组配置与四维模型定价 ====================
-	r.broker.Publish("INFO", "PHASE-6", "正在全量同步分组定义、加价后分组倍率与 %d 个模型的四维定价...", len(pricing.Data))
+	// ==================== 阶段 6：差量同步目标站分组配置与四维模型定价 ====================
+	r.broker.Publish("INFO", "PHASE-6", "正在比对并同步分组定义、加价后分组倍率与 %d 个模型的四维定价...", len(pricing.Data))
 	optPayloads := []struct {
 		key string
 		val any
@@ -1170,12 +1200,20 @@ func (r *Reconciler) RunSync(ctx context.Context, opts SyncOptions) (*model.Sync
 		{"ModelPrice", targetModelPrice},
 		{"CacheRatio", targetCacheRatio},
 	}
+	updatedOpts := 0
 	for _, item := range optPayloads {
 		b, _ := json.Marshal(item.val)
-		if err := localClient.UpdateOption(ctx, item.key, string(b)); err != nil {
+		newVal := string(b)
+		// 若目标站现有 JSON 配置与目标值语义一致，则跳过冗余写入
+		if jsonSemanticEqual(localOpts[item.key], newVal) {
+			continue
+		}
+		if err := localClient.UpdateOption(ctx, item.key, newVal); err != nil {
 			return failRun("failed", err)
 		}
+		updatedOpts++
 	}
+	r.broker.Publish("INFO", "PHASE-6", "计费与分组配置同步完成：实际写入 %d 项，跳过 %d 项无变更配置", updatedOpts, len(optPayloads)-updatedOpts)
 
 	// ==================== 阶段 7：数据库旧令牌清理 + 模型状态/延迟/吞吐指标同步 ====================
 	if strings.TrimSpace(pgDSN) != "" {
@@ -1396,6 +1434,83 @@ func filterModelsByGlob(models []string, globCSV string) []string {
 		}
 	}
 	return out
+}
+
+// channelNeedsUpdate 判断目标站现有渠道与期望配置是否存在差异；无差异时跳过 PUT 写入以防触发缓存竞态。
+func channelNeedsUpdate(existing newapi.ChannelItem, wantName, wantBaseURL, wantModelsCSV, wantGroup string, bound model.ResourceBinding, wantTokenID int, wantPlainKey string) bool {
+	if existing.Status != 1 {
+		return true
+	}
+	if existing.Type != ChannelTypeNewAPI {
+		return true
+	}
+	if strings.TrimSpace(existing.Name) != strings.TrimSpace(wantName) {
+		return true
+	}
+	if normalizeURL(existing.BaseURL) != normalizeURL(wantBaseURL) {
+		return true
+	}
+	if strings.TrimSpace(existing.Group) != strings.TrimSpace(wantGroup) {
+		return true
+	}
+	if strings.TrimSpace(existing.Tag) != ManagedChannelTag {
+		return true
+	}
+	if canonicalCSV(existing.Models) != canonicalCSV(wantModelsCSV) {
+		return true
+	}
+	// 核验上游令牌是否发生变化（New API 列表接口通常隐藏 key，需结合本地绑定表的 Token ID 判定）
+	if existing.Key != "" && existing.Key != wantPlainKey {
+		return true
+	}
+	if bound.LocalChannelID != existing.ID || bound.UpstreamTokenID != wantTokenID {
+		return true
+	}
+	return false
+}
+
+// canonicalCSV 将逗号分隔的模型清单去重排序后归一化，用于稳定的集合等价性比对。
+func canonicalCSV(csv string) string {
+	parts := strings.Split(csv, ",")
+	seen := make(map[string]struct{}, len(parts))
+	out := make([]string, 0, len(parts))
+	for _, p := range parts {
+		s := strings.TrimSpace(p)
+		if s == "" {
+			continue
+		}
+		if _, ok := seen[s]; !ok {
+			seen[s] = struct{}{}
+			out = append(out, s)
+		}
+	}
+	sort.Strings(out)
+	return strings.Join(out, ",")
+}
+
+// jsonSemanticEqual 比较两段 JSON 字符串在规范化序列化后是否语义等价，避免键顺序或空格差异导致冗余写入。
+func jsonSemanticEqual(a, b string) bool {
+	a = strings.TrimSpace(a)
+	b = strings.TrimSpace(b)
+	if a == b {
+		return true
+	}
+	if a == "" || b == "" {
+		return false
+	}
+	var va, vb any
+	if err := json.Unmarshal([]byte(a), &va); err != nil {
+		return false
+	}
+	if err := json.Unmarshal([]byte(b), &vb); err != nil {
+		return false
+	}
+	na, err1 := json.Marshal(va)
+	nb, err2 := json.Marshal(vb)
+	if err1 != nil || err2 != nil {
+		return false
+	}
+	return string(na) == string(nb)
 }
 
 func formatChannelName(tpl, group string) string {
